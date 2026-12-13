@@ -1,0 +1,225 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+
+          Set-Service -Name TermService -StartupType Automatic
+          Restart-Service -Name TermService -Force
+
+      - name: Enable Audio
+        run: |
+          foreach ($svc in "AudioEndpointBuilder", "Audiosrv") {
+              Set-Service -Name $svc -StartupType Automatic
+              Start-Service -Name $svc -ErrorAction SilentlyContinue
+          }
+
+          $p = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $p -Force | Out-Null
+          Set-ItemProperty -Path $p -Name "fDisableAudioCapture" -Value 0 -Type DWord -Force
+
+          Get-Service Audiosrv, AudioEndpointBuilder | Format-Table Name, Status
+
+      - name: Keep Session Alive After Disconnect
+        run: |
+          $paths = @(
+              'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services',
+              'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          )
+          foreach ($p in $paths) {
+              New-Item -Path $p -Force | Out-Null
+              Set-ItemProperty -Path $p -Name "MaxDisconnectionTime" -Value 0 -Type DWord -Force
+              Set-ItemProperty -Path $p -Name "MaxIdleTime"          -Value 0 -Type DWord -Force
+              Set-ItemProperty -Path $p -Name "MaxConnectionTime"    -Value 0 -Type DWord -Force
+              Set-ItemProperty -Path $p -Name "fResetBroken"         -Value 0 -Type DWord -Force
+          }
+
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+
+          $pp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
+          New-Item -Path $pp -Force | Out-Null
+          Set-ItemProperty -Path $pp -Name "NoLockScreen" -Value 1 -Type DWord -Force
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User
+        run: |
+          # تعطيل شرط تعقيد الباسورد عشان ويندوز يقبل الباسورد البسيط
+          secedit /export /cfg C:\secpol.cfg
+          (Get-Content C:\secpol.cfg) -replace 'PasswordComplexity = 1','PasswordComplexity = 0' | Set-Content C:\secpol.cfg
+          secedit /configure /db C:\Windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY
+          Remove-Item C:\secpol.cfg -Force -ErrorAction SilentlyContinue
+
+          $securePass = ConvertTo-SecureString "souhaib2008" -AsPlainText -Force
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+              Set-LocalUser -Name "RDP" -Password $securePass
+          } else {
+              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+
+          # ===== فحص =====
+          $u = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
+          if (-not $u -or -not $u.Enabled) {
+              Write-Error "CHECK FAILED: user RDP missing or disabled"
+              exit 1
+          }
+          $inRdp = Get-LocalGroupMember -Group "Remote Desktop Users" | Where-Object { $_.Name -like "*\RDP" }
+          if (-not $inRdp) {
+              Write-Error "CHECK FAILED: RDP not in Remote Desktop Users"
+              exit 1
+          }
+          Write-Host "CHECK OK: user RDP exists, enabled, and allowed for Remote Desktop"
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+          if (-not (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
+              Write-Error "CHECK FAILED: Tailscale was not installed"
+              exit 1
+          }
+          Write-Host "CHECK OK: Tailscale installed"
+
+      - name: Establish Tailscale Connection
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID --unattended
+
+          $tsIP = $null
+          foreach ($i in 1..12) {
+              $tsIP = (& $ts ip -4 2>$null | Select-Object -First 1)
+              if ($tsIP) { break }
+              Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+              Write-Error "CHECK FAILED: Tailscale IP not assigned (check TAILSCALE_AUTH_KEY: expired or used one-time?)"
+              & $ts status
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          Write-Host "CHECK OK: Tailscale IP = $tsIP"
+          & $ts status
+
+      - name: Verify RDP Accessibility
+        run: |
+          Set-Service -Name TermService -StartupType Automatic
+          Restart-Service -Name TermService -Force
+          Start-Sleep -Seconds 10
+
+          Write-Host "--- TermService status ---"
+          Get-Service TermService | Format-Table Name, Status
+          if ((Get-Service TermService).Status -ne "Running") {
+              Write-Error "CHECK FAILED: TermService is not running"
+              exit 1
+          }
+
+          Write-Host "--- Listening on 3389 ---"
+          Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue |
+              Format-Table LocalAddress, LocalPort, State
+
+          # فحص محلي مع إعادة محاولات (هذا الفحص الحرج)
+          $ok = $false
+          foreach ($i in 1..6) {
+              $t = Test-NetConnection -ComputerName 127.0.0.1 -Port 3389 -WarningAction SilentlyContinue
+              if ($t.TcpTestSucceeded) { $ok = $true; break }
+              Write-Host "Attempt $i failed, retrying..."
+              Start-Sleep -Seconds 10
+          }
+          if (-not $ok) {
+              Write-Error "CHECK FAILED: RDP is not listening on port 3389 locally"
+              exit 1
+          }
+          Write-Host "CHECK OK: RDP is listening locally on 3389"
+
+          # فحص الصوت
+          foreach ($svc in "AudioEndpointBuilder", "Audiosrv") {
+              $s = Get-Service $svc -ErrorAction SilentlyContinue
+              Write-Host "Audio service $svc : $($s.Status)"
+          }
+
+          # فحص عبر عنوان Tailscale (للمعلومة فقط، ما يوقف الـ workflow)
+          $t = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          if ($t.TcpTestSucceeded) {
+              Write-Host "INFO: reachable via Tailscale IP too."
+          } else {
+              Write-Host "INFO: self-test via Tailscale IP failed (often normal). Test from your own device."
+          }
+
+      - name: Prepare Save Folder
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\Save-Here" | Out-Null
+          if (-not (Test-Path "C:\Save-Here")) {
+              Write-Error "CHECK FAILED: could not create C:\Save-Here"
+              exit 1
+          }
+          Write-Host "CHECK OK: C:\Save-Here ready"
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: souhaib2008"
+          Write-Host "Put files you want to keep in C:\Save-Here (or Desktop/Documents/Downloads)"
+          Write-Host "==================`n"
+
+          $deadline = (Get-Date).AddMinutes(345)
+          while ((Get-Date) -lt $deadline) {
+              Write-Host "[$(Get-Date)] RDP Active - Cancel the workflow to end the session and save files"
+              Start-Sleep -Seconds 60
+          }
+
+      - name: Zip Files
+        if: always()
+        run: |
+          $paths = @(
+              "C:\Save-Here",
+              "C:\Users\RDP\Desktop",
+              "C:\Users\RDP\Documents",
+              "C:\Users\RDP\Downloads",
+              "C:\Users\RDP\Pictures"
+          ) | Where-Object { Test-Path $_ }
+
+          if ($paths.Count -gt 0) {
+              Compress-Archive -Path $paths -DestinationPath "C:\rdp-files.zip" -Force
+              Write-Host "Zip created: $((Get-Item C:\rdp-files.zip).Length) bytes"
+          } else {
+              Write-Host "No files found to save."
+          }
+
+      - name: Upload Files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-files-${{ github.run_id }}
+          path: C:\rdp-files.zip
+          retention-days: 7
+          if-no-files-found: warn
