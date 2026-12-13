@@ -1,0 +1,158 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+      - name: Enable Audio
+        run: |
+          foreach ($svc in "AudioEndpointBuilder", "Audiosrv") {
+              Set-Service -Name $svc -StartupType Automatic
+              Start-Service -Name $svc -ErrorAction SilentlyContinue
+          }
+
+          $p = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $p -Force | Out-Null
+          Set-ItemProperty -Path $p -Name "fDisableAudioCapture" -Value 0 -Type DWord -Force
+
+          Get-Service Audiosrv, AudioEndpointBuilder | Format-Table Name, Status
+
+      - name: Keep Session Alive After Disconnect
+        run: |
+          $paths = @(
+              'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services',
+              'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          )
+          foreach ($p in $paths) {
+              New-Item -Path $p -Force | Out-Null
+              Set-ItemProperty -Path $p -Name "MaxDisconnectionTime" -Value 0 -Type DWord -Force
+              Set-ItemProperty -Path $p -Name "MaxIdleTime"          -Value 0 -Type DWord -Force
+              Set-ItemProperty -Path $p -Name "MaxConnectionTime"    -Value 0 -Type DWord -Force
+              Set-ItemProperty -Path $p -Name "fResetBroken"         -Value 0 -Type DWord -Force
+          }
+
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' -Force | Out-Null
+          Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization' `
+                           -Name "NoLockScreen" -Value 1 -Type DWord -Force
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User
+        run: |
+          # تعطيل شرط تعقيد الباسورد عشان ويندوز يقبل souhaib2008
+          secedit /export /cfg C:\secpol.cfg
+          (Get-Content C:\secpol.cfg) -replace 'PasswordComplexity = 1','PasswordComplexity = 0' | Set-Content C:\secpol.cfg
+          secedit /configure /db C:\Windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY
+          Remove-Item C:\secpol.cfg -Force
+
+          $securePass = ConvertTo-SecureString "souhaib2008" -AsPlainText -Force
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+
+          if (-not (Get-LocalUser -Name "RDP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Prepare Save Folder
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\Save-Here" | Out-Null
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: souhaib2008"
+          Write-Host "Put files you want to keep in C:\Save-Here (or Desktop/Documents/Downloads)"
+          Write-Host "==================`n"
+
+          $deadline = (Get-Date).AddMinutes(345)
+          while ((Get-Date) -lt $deadline) {
+              Write-Host "[$(Get-Date)] RDP Active - Cancel the workflow to end the session and save files"
+              Start-Sleep -Seconds 60
+          }
+
+      - name: Zip Files
+        if: always()
+        run: |
+          $paths = @(
+              "C:\Save-Here",
+              "C:\Users\RDP\Desktop",
+              "C:\Users\RDP\Documents",
+              "C:\Users\RDP\Downloads",
+              "C:\Users\RDP\Pictures"
+          ) | Where-Object { Test-Path $_ }
+
+          if ($paths.Count -gt 0) {
+              Compress-Archive -Path $paths -DestinationPath "C:\rdp-files.zip" -Force
+          } else {
+              Write-Host "No files found to save."
+          }
+
+      - name: Upload Files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-files-${{ github.run_id }}
+          path: C:\rdp-files.zip
+          retention-days: 7
+          if-no-files-found: warn
